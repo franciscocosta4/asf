@@ -28,11 +28,11 @@ from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
-ENDPOINT = (
-    "https://api.iaedu.pt/agent-chat//api/v1/agent/"
-    "cmor5objoex9gfp01vm7p95jh/stream"
-)
-CHANNEL_ID = "cmwt77abd0s80it01gdxa8n6w"
+#ENDPOINT = (
+#    "https://api.iaedu.pt/agent-chat//api/v1/agent/"
+#    "cmor5objoex9gfp01vm7p95jh/stream"
+#)
+
 
 #: Modelo fixo no servidor — todos os agentes usam este mesmo modelo.
 MODEL = "gpt-5.5"
@@ -40,6 +40,9 @@ TIMEOUT = 180.0
 TERMINAL_EVENTS = frozenset({"done", "error"})
 
 load_dotenv(Path(__file__).resolve().parents[2] / ".env")
+
+ENDPOINT = os.getenv("ENDPOINT", "")
+CHANNEL_ID = os.getenv("CHANNEL_ID", "")
 
 
 class LLMError(RuntimeError):
