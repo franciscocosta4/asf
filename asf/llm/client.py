@@ -28,12 +28,6 @@ from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 
-#ENDPOINT = (
-#    "https://api.iaedu.pt/agent-chat//api/v1/agent/"
-#    "cmor5objoex9gfp01vm7p95jh/stream"
-#)
-
-
 #: Modelo fixo no servidor — todos os agentes usam este mesmo modelo.
 MODEL = "gpt-5.5"
 TIMEOUT = 180.0
@@ -116,20 +110,6 @@ class LLMClient:
             raise LLMError(f"Falha de rede a contactar {ENDPOINT}: {exc}") from exc
         finally:
             conn.close()
-
-    def chat(self, message: str, thread_id: str | None = None) -> str:
-        """Devolve a resposta completa em texto (sem streaming)."""
-        tokens: list[str] = []
-        final: list[str] = []
-        for event in self.stream(message, thread_id):
-            kind, content = event.get("type"), event.get("content")
-            if kind == "token" and content:
-                tokens.append(content)
-            elif kind == "message" and isinstance(content, dict):
-                final.append(content.get("content") or "")
-            elif kind == "error":
-                raise LLMError(str(content))
-        return "".join(tokens) or "".join(final)
 
 
 def _multipart(fields: dict[str, str]) -> tuple[bytes, str]:

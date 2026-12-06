@@ -6,9 +6,6 @@ sidebar, abre um ``thread_id`` novo e faz streaming da resposta para o chat.
 Teclas: Enter submete, Ctrl+Q sai.
 """
 
-import json
-import uuid
-from pathlib import Path
 from typing import Any
 
 from rich.markup import escape
@@ -18,25 +15,11 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Footer, Header, Input, Label, ListItem, ListView, Static
 
+from asf.core.state import ASFState, load_store
 from asf.llm import LLMClient, LLMError
-
-STATE_FILE = Path(__file__).resolve().parents[1] / ".asf_state.json"
 
 #: Cor (markup Rich) das respostas do LLM. Trocar para "grey70" para cinza.
 REPLY_STYLE = "white"
-
-
-def _load_state() -> dict[str, Any]:
-    if STATE_FILE.exists():
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
-    return {"executions": {}, "audit": {}}
-
-
-def _save_state(state: dict[str, Any]) -> None:
-    STATE_FILE.write_text(
-        json.dumps(state, indent=2, ensure_ascii=False, default=str),
-        encoding="utf-8",
-    )
 
 
 class ChatLog(Static):
@@ -104,9 +87,9 @@ class ASFApp(App):
         chat.append("[dim]Submeta uma Issue ou User Story para falar com o LLM.[/dim]")
         chat.append()
 
-        state = _load_state()
+        state = load_store()
         exec_list = self.query_one(ExecutionList)
-        for execution_id, data in state["executions"].items():
+        for execution_id, data in state.get("executions", {}).items():
             exec_list.add_execution(execution_id, data.get("issue", ""))
 
         self.query_one("#chat-input", Input).focus()
@@ -127,21 +110,18 @@ class ASFApp(App):
             chat.append("[bold red]❌ ASF_LLM_API_KEY não definida no .env[/bold red]")
             return
 
-        state = _load_state()
-        execution_id = f"exec-{len(state['executions']) + 1:04d}"
+        state = load_store()
+        execution_id = f"exec-{len(state.get('executions', {})) + 1:04d}"
         thread_id = client.new_thread()
-        state["executions"][execution_id] = {
-            "execution_id": execution_id,
-            "status": "running",
-            "issue": text,
-            "thread_id": thread_id,
-            "current_agent": "orchestrator",
-            "failure_reason": None,
-        }
-        state["audit"].setdefault(execution_id, []).append(
-            {"event": "issue_received", "execution_id": execution_id, "issue": text}
+        execution = ASFState(
+            execution_id=execution_id,
+            issue=text,
+            status="running",
+            thread_id=thread_id,
+            current_agent="orchestrator",
         )
-        _save_state(state)
+        execution.log("issue_received", execution_id=execution_id, issue=text)
+        execution.save()
 
         self.query_one(ExecutionList).add_execution(execution_id, text)
         self._run_llm(execution_id, text, thread_id, client, chat)
@@ -200,19 +180,16 @@ class ASFApp(App):
 
     def _finish(self, execution_id: str, failure: str | None) -> None:
         """Grava o resultado da execução no estado e no audit."""
-        state = _load_state()
-        entry = state["executions"][execution_id]
-        entry["status"] = "failed" if failure else "done"
-        entry["current_agent"] = "orchestrator" if failure else "completed"
-        entry["failure_reason"] = failure
-        state["audit"].setdefault(execution_id, []).append(
-            {
-                "event": "execution_failed" if failure else "execution_completed",
-                "execution_id": execution_id,
-                **({"reason": failure} if failure else {}),
-            }
+        state = ASFState.load(execution_id)
+        state.status = "failed" if failure else "done"
+        state.current_agent = "orchestrator" if failure else "completed"
+        state.failure_reason = failure
+        state.log(
+            "execution_failed" if failure else "execution_completed",
+            execution_id=execution_id,
+            **({"reason": failure} if failure else {}),
         )
-        _save_state(state)
+        state.save()
 
 
 def main() -> None:

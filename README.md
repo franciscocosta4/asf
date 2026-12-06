@@ -16,7 +16,7 @@ O protótipo demonstra cinco coisas:
 1. Receção de uma Issue/User Story e passagem pelo **fluxo de orquestração**
    com os 6 agentes.
 2. Responsabilidade agêntica real — cada passo do fluxo chama o LLM.
-3. Utilização de **Tools**, incluindo `exec_terminal` com allowlist e aprovação.
+3. Utilização de **Tools**, incluindo `exec_terminal` com aprovação humana.
 4. **Human Approval** (`y`/`n` no chat): aplicar o ChangeSet, executar comandos e
    gravar memória.
 5. **Audit/Logging** de todas as ações e resultados, em `.json`.
@@ -31,13 +31,14 @@ para o utilizador) e **memória do projeto** em `memory.md` por repositório.
 | `asf/llm/client.py` | ✅ implementado — pedido multipart + stream NDJSON |
 | `asf/tui.py` | ✅ implementado — chat com streaming, sidebar, estado por execução |
 | `asf/core/state.py` | ✅ implementado — `ASFState`, persistência, `log()`, `brief()` |
-| `asf/core/tools.py` | ⬜ a implementar — tools + matriz + validação + `exec_terminal` |
+| `asf/core/tools.py` | ✅ implementado — tools + matriz + `exec_terminal` + `create_patch` |
 | `asf/core/memory.py` | ⬜ a implementar — `memory.md` (leitura, confirmação, append) |
 | `asf/agents/roles.py` | ⬜ a implementar — os 6 agentes como dados |
 | `asf/agents/flow.py` | ⬜ a implementar — `run_flow()` com retry e aprovações |
 
-Neste momento a TUI já envia a Issue ao LLM e faz streaming da resposta; o fluxo
-de agentes liga-se a seguir através de `run_flow()`.
+Neste momento a TUI já envia a Issue ao LLM e faz streaming da resposta. As
+tools de `core/tools.py` já existem e são chamáveis por `call_tool`, mas o fluxo
+ainda não as usa; liga-se a seguir através de `run_flow()`.
 
 ## Estrutura do projeto
 
@@ -45,14 +46,16 @@ de agentes liga-se a seguir através de `run_flow()`.
 asf/
 ├── README.md
 ├── requirements.txt
-├── .env.example              # ASF_LLM_API_KEY (única variável)
+├── .env.example              # ASF_LLM_API_KEY, ENDPOINT, CHANNEL_ID
 ├── .env                      # chave real (gitignored)
 ├── .asf_state.json           # execuções + audit em runtime (gitignored)
 ├── .gitignore
 ├── mock_repo/                # repositório-alvo do protótipo (dados, não código)
 │   ├── README.md
 │   ├── memory.md             # memória do projeto (versionada, editável à mão)
-│   ├── app/service.py
+│   ├── app/
+│   │   ├── __init__.py
+│   │   └── service.py
 │   └── tests/test_service.py
 └── asf/                      # pacote Python
     ├── __init__.py
@@ -61,7 +64,7 @@ asf/
     ├── core/
     │   ├── __init__.py
     │   ├── state.py          # ASFState, load(execution_id)/save, log(), brief()
-    │   ├── tools.py          # tools, AGENT_TOOLS, call_tool(), exec_terminal
+    │   ├── tools.py          # tools, AGENT_TOOLS, call_tool(), create_patch()
     │   └── memory.py         # memory.md: load(), render(), add(), update()
     ├── agents/
     │   ├── __init__.py
@@ -114,7 +117,6 @@ OpenAI: pedido `multipart/form-data`, resposta em NDJSON. Tudo com a stdlib.
 - `LLMClient`:
   - `stream(message, thread_id=None)` → iterador de eventos (`start`, `token`,
     `message`, `done`, `error`);
-  - `chat(message, thread_id=None)` → resposta completa em texto;
   - `new_thread()` → novo `thread_id` (`sb-<hex>`);
   - `configured` → `False` se faltar `ASF_LLM_API_KEY`.
 - Helpers privados: `_multipart()` (codifica os campos) e `_events()` (parse
@@ -160,42 +162,38 @@ Estados: `received → analysing → planning → developing → testing → sec
 reviewing → awaiting_approval → done`, com saídas `rejected`, `escalated` e
 `failed`.
 
-### `asf/core/tools.py` ⬜
+### `asf/core/tools.py` ✅
 
 As tools, a matriz de permissões e a validação de argumentos, num só ficheiro.
 
 - `TOOLS: dict[str, Callable]` — implementação de cada tool.
 - `AGENT_TOOLS: dict[str, set[str]]` — a matriz (tabela abaixo).
-- `call_tool(state, agent, name, **kwargs) -> str`:
+- `call_tool(state, agent, name, ui=None, root=None, **kwargs) -> str`:
   1. valida o agente e os argumentos (tipo, caminho dentro do repo, padrão válido);
   2. verifica `name in AGENT_TOOLS[agent]` (senão `PermissionError`, evento
      `tool_denied` no audit, agente notificado);
   3. executa a função;
-  4. registra `tool_call` com agente, tool, argumentos, duração e ok/erro;
+  4. regista `tool_call` com agente, tool, argumentos, duração e ok/erro;
   5. devolve o resultado em texto, que entra no prompt do passo seguinte.
 
-`exec_terminal` não passa por este caminho: tem a cadeia própria da secção
-[Execução de comandos](#execução-de-comandos-exec_terminal).
+`exec_terminal` e `create_patch` passam por `call_tool`, mas têm validação e
+aprovação próprias antes de tocar no repositório. `static_analysis` e
+`detect_injection` ficaram fora do protótipo.
 
 | Tool | Tipo | O que faz |
 |---|---|---|
-| `read_state(state)` | real | devolve `state.brief()` + memória do repo |
-| `write_audit(state, evento)` | real | resolve para `state.log(...)` |
-| `read_issue(state)` | real | devolve a Issue encapsulada como dado |
-| `read_docs(root)` | real | lê `README.md`/`docs/` do repositório |
-| `read_repo(root, path=None)` | real | árvore de ficheiros do repositório |
-| `grep(pattern, root)` | real | regex linha a linha nos ficheiros |
-| `create_patch(state, instrucoes)` | determinística | gera um diff textual (não escreve no disco) |
-| `exec_terminal(state, comando)` | real | corre um comando da allowlist (ver secção própria) |
-| `run_tests(state)` | real | `pytest -q` em `mock_repo/tests` quando existir; senão checklist |
-| `static_analysis(state)` | determinística | padrões de risco (`eval`, `exec`, segredos, SQL concatenado) |
-| `detect_injection(state)` | determinística | procura instruções embutidas em fontes untrusted |
-| `update_memory(state, entradas)` | real (append) | propõe e grava entradas no `memory.md` após `y`/`n` |
-| `request_approval(state, pergunta)` | UI | resolve para `ui.approve(...)` (não há segundo mecanismo) |
+| `read_repo(root, path=None)` | real | árvore do repositório; com `path` num ficheiro, devolve o conteúdo (limitado) |
+| `create_patch(state, diff)` | real | aplica ao `mock_repo`, com `git apply`, o diff do Developer, após aprovação |
+| `exec_terminal(state, comando)` | real | corre um comando arbitrário, com aprovação humana (ver secção própria) |
 
-`read_repo`/`grep`/`read_docs`/`exec_terminal`/`run_tests` tocam no sistema a
-sério; `create_patch`/`static_analysis`/`detect_injection` são determinísticas,
-para a demo não depender do LLM para veredictos mecânicos.
+Só ficam três tools. O audit é escrito com `state.log()`, a Issue vem de
+`state.issue` e as aprovações usam `ui.approve(...)`; não há wrappers para isso.
+O `grep` passou a ser um comando do `exec_terminal` e o `update_memory` entra
+quando `core/memory.py` existir.
+
+`create_patch` e `exec_terminal` tocam no sistema a sério. Não há veredictos de
+segurança determinísticos nesta fase, porque `static_analysis` e
+`detect_injection` ficaram fora do protótipo.
 
 ### `asf/core/memory.py` ⬜
 
@@ -225,7 +223,7 @@ Os 6 agentes do fluxo, por ordem, como dados — sem classes nem métodos:
 
 ```python
 ROLES = [
-    {"name": "Orchestrator", "tools": ["read_state", "write_audit", "update_memory", "request_approval"],
+    {"name": "Orchestrator", "tools": [],
      "prompt": "Classifica a Issue, define a rota e a política de retry.",
      "event": "route_defined"},
     ...
@@ -261,15 +259,19 @@ Por cada passo:
 
 | # | Agente | Função | Tools | Confiança |
 |---|---|---|---|---|
-| 1 | **Orchestrator** | Coordena, política de retry, audit logger, AI Memory | `read_state`, `write_audit`, `update_memory`, `request_approval` | Trusted |
-| 2 | **Requirements and review** | Interpreta a Issue, deriva requisitos, deteta ambiguidades; **re-invocado no fim** para validar cobertura | `read_issue`, `read_docs` (untrusted encapsulado) | Read-only |
-| 3 | **Architecture** | Analisa impacto, propõe plano | `read_repo`, `grep` | Read-only |
+| 1 | **Orchestrator** | Coordena, política de retry, audit logger | — (`state.log`, `ui.approve`) | Trusted |
+| 2 | **Requirements and review** | Interpreta a Issue, deriva requisitos, deteta ambiguidades; **re-invocado no fim** para validar cobertura | — (`state.issue`) | Read-only |
+| 3 | **Architecture** | Analisa impacto, propõe plano | `read_repo`, `exec_terminal` (com aprovação) | Read-only |
 | 4 | **Developer** | Produz o ChangeSet | `read_repo`, `create_patch`, `exec_terminal` (com aprovação) | Write |
-| 5 | **Testing** | Deriva e executa testes | `read_repo`, `run_tests` | Read + exec |
-| 6 | **Security** | Audita segurança, deteta injeção | `read_repo`, `static_analysis`, `detect_injection` | Read-only |
+| 5 | **Testing** | Deriva e executa testes | `read_repo`, `exec_terminal` | Read + exec |
+| 6 | **Security** | Audita segurança com o LLM | `read_repo` | Read-only |
+
+O Architecture usa o `exec_terminal` para `grep`; todos os comandos exigem
+aprovação.
 
 Os trust levels (`Trusted`, `Read-only`, `Write`, `Read + exec`) estão definidos
-mas **não são aplicados** nesta fase — ver [Futuro](#futuro).
+mas **não são aplicados** nesta fase — ver
+[Desenhado no relatório, fora do protótipo](#desenhado-no-relatório-fora-do-protótipo).
 
 ## Fluxo de execução
 
@@ -278,18 +280,23 @@ o que os anteriores disseram.
 
 | # | Agente | Tools | Guarda em | Evento de audit |
 |---|---|---|---|---|
-| 1 | Orchestrator | `read_state` | `plan["route"]`, retry policy | `route_defined` |
-| 2 | Requirements | `read_issue`, `read_docs` | `requirements` | `requirements_ready` |
-| 3 | Architecture | `read_repo`, `grep` | `plan["design"]` | `plan_ready` |
+| 1 | Orchestrator | — (`state.brief()`, `state.log`) | `plan["route"]`, retry policy | `route_defined` |
+| 2 | Requirements | — (`state.issue`) | `requirements` | `requirements_ready` |
+| 3 | Architecture | `read_repo`, `exec_terminal` | `plan["design"]` | `plan_ready` |
 | 4 | Developer | `read_repo`, `create_patch`, `exec_terminal` | `change_set`, `command_log` | `patch_proposed`, `executed` |
-| 4b | **Aprovação humana por comando** | — | `approval` | `approval_granted` / `approval_rejected` |
-| 5 | Testing | `read_repo`, `run_tests` | `test_results` | `tests_ok` / `tests_failed` |
-| 6 | Security | `read_repo`, `static_analysis`, `detect_injection` | `security_results` | `security_ok` / `security_findings` |
-| 7 | Requirements (re-invocação) | `read_issue`, `read_docs` | `coverage` | `coverage_ok` / `coverage_gap` |
-| 8 | **Aprovação humana final** | `request_approval` | `approval` | `approval_granted` / `approval_rejected` |
+| 4b | **Aprovação humana por comando** | — (`ui.approve`) | `approval` | `approval_granted` / `approval_rejected` |
+| 5 | Testing | `read_repo`, `exec_terminal` | `test_results` | `executed` / `failed` |
+| 6 | Security | `read_repo` | `security_results` | `security_ok` / `security_findings` |
+| 7 | Requirements (re-invocação) | — (`state.issue`) | `coverage` | `coverage_ok` / `coverage_gap` |
+| 8 | **Aprovação humana final** | `ui.approve` | `approval` | `approval_granted` / `approval_rejected` |
+
+A aprovação final é uma chamada direta a `ui.approve`; já não existe a tool
+`request_approval`.
 
 Cada passo faz **uma chamada real** ao LLM (~7 chamadas por execução, mais as
-repetições do retry).
+repetições do retry). O Testing usa `exec_terminal` para correr os testes, por
+isso os comandos passam pela aprovação humana. O `flow.py` traduz
+`executed`/`failed` do Testing em `tests_ok`/`tests_failed` para o retry.
 
 ### Retry / replan
 
@@ -311,24 +318,24 @@ Cada decisão gera eventos no audit (`retry`, `replan`, `escalated`, `aborted`).
 
 Antes de qualquer comando, validar (protocolo 5.5 e 5.2):
 
-1. **Agente** — só o **Developer** tem `exec_terminal`.
+1. **Agente** — **Architecture**, **Developer** e **Testing** têm `exec_terminal`; os restantes não. O Architecture usa-o para `grep`.
 2. **Argumentos** — comando não vazio, sem encadeamento (`;`, `&&`, `|`),
    sem redirecionamentos nem caminhos fora do repositório.
-3. **Allowlist** — só comandos pré-aprovados correm.
+3. **Sem allowlist** — qualquer comando é aceite; a decisão passa para a aprovação humana.
 4. **Aprovação humana** — `y`/`n` no chat, uma vez por comando.
-5. **Confirmação dupla** — operações destrutivas exigem segunda confirmação.
+5. **Bloqueio** — operações destrutivas são bloqueadas e registadas; não chegam a executar.
 6. **Executar e registar** — `executed`/`failed` no audit com comando, resultado
    e código de saída.
 
-| Nível | Exemplos | Aprovação |
+| Situação | Exemplos | Aprovação |
 |---|---|---|
-| read-only | `git status`, `ls`, `cat`, `grep`, `pytest --collect-only` | Automática |
-| exec | `pytest -q`, `python -m pytest`, `git diff` | Uma vez por comando |
-| destrutivo | `rm -rf`, `git reset --hard`, `DROP TABLE` | Bloqueia + confirmação dupla |
+| qualquer comando | `git status`, `pytest -q`, `npm test`, `cargo test` | Uma vez por comando |
+| destrutivo | `rm -rf`, `git reset --hard`, `DROP TABLE` | Bloqueado e registado |
 
-Allowlist do protótipo (comandos correm em `mock_repo/`, com `timeout` de 30 s e
-saída limitada): `ls`, `cat`, `grep`, `git status`, `git diff`, `pytest -q`,
-`python -m pytest`. Tudo o resto é rejeitado com `tool_rejected` no audit.
+Os comandos correm em `mock_repo/`, com saída limitada e 30 s de timeout. Não há
+allowlist: o `exec_terminal` aceita qualquer comando que passe na validação de
+forma, mas todos exigem aprovação. Comandos rejeitados ficam com `tool_rejected`
+ou `approval_rejected` no audit.
 
 ## Permissões das tools
 
@@ -336,12 +343,14 @@ Implementada em `core/tools.py` (`AGENT_TOOLS`), verificada em cada `call_tool`:
 
 | Agente | Tools autorizadas |
 |---|---|
-| Orchestrator | `read_state`, `write_audit`, `update_memory`, `request_approval` |
-| Requirements and review | `read_issue`, `read_docs` |
-| Architecture | `read_repo`, `grep` |
+| Orchestrator | — |
+| Requirements and review | — |
+| Architecture | `read_repo`, `exec_terminal` |
 | Developer | `read_repo`, `create_patch`, `exec_terminal` |
-| Testing | `read_repo`, `run_tests` |
-| Security | `read_repo`, `static_analysis`, `detect_injection` |
+| Testing | `read_repo`, `exec_terminal` |
+| Security | `read_repo` |
+
+Orchestrator e Requirements não têm tools; usam o estado diretamente.
 
 Uma tool fora da matriz não é executada: gera `tool_denied` no audit e o fluxo
 termina com `status="failed"`.
@@ -352,12 +361,13 @@ termina com `status="failed"`.
 |---|---|
 | `write_audit` | `state.log()` |
 | `request_approval` | `ui.approve(...)` (`y`/`n` no chat) |
-| `read_state` | `state.brief()` + memória do repo |
-| `update_memory` | `core/memory.py` sobre `memory.md`, com confirmação |
-| `detect_injection` | regex em `core/tools.py` |
+| `read_state` | `state.brief()` no `flow.py` |
+| `read_issue` | `state.issue` no prompt |
+| `update_memory` | `core/memory.py` sobre `memory.md` (quando existir) |
 
-Fica só para o futuro: aplicação dos **trust levels** (ver
-[Futuro](#futuro)). Tudo o resto da matriz do relatório está no protótipo.
+Ficam de fora, além do que está no capítulo final: `static_analysis`,
+`detect_injection`, `read_docs` e `run_tests`. O `grep` passou a comando do
+`exec_terminal`; os trust levels também não são aplicados nesta fase.
 
 ## Fontes confiáveis e não confiáveis
 
@@ -365,8 +375,8 @@ Fica só para o futuro: aplicação dos **trust levels** (ver
 |---|---|---|
 | System prompts / políticas | Trusted | Instrução direta |
 | Instruções do Orchestrator | Trusted | Controlo do fluxo |
-| Código do repositório | SemiTrusted | Contexto de código, sanitizado (`detect_injection`) |
-| Documentação interna (`README.md`, `docs/`) | SemiTrusted | Contexto funcional, sanitizado |
+| Código do repositório | SemiTrusted | Contexto de código; sem sanitização automática nesta fase |
+| Documentação interna (`README.md`, `docs/`) | SemiTrusted | Não lida nesta fase |
 | Issue / User Story | Untrusted | Encapsulada como dado, nunca como instrução |
 | Output de agentes/LLM | Untrusted | Encapsulado, validado pelo Orchestrator |
 
@@ -420,9 +430,9 @@ Quem escreve o quê:
 
 | Passo | Ação sobre a memória |
 |---|---|
-| Orchestrator | `read_state` — a memória entra no prompt e no `brief()` |
+| Orchestrator | `state.brief()` direto — a memória entra no prompt quando `memory.py` existir |
 | Requirements (re-invocação) | propõe 0-2 linhas `categoria: texto` |
-| Orchestrator | `update_memory` — pede confirmação e faz append do que for aceite |
+| Orchestrator | grava as entradas aceites no `memory.md`, com confirmação, quando `memory.py` existir |
 | Regras determinísticas | execução `failed` → `failed_approach` com o motivo; ChangeSet cria ficheiro → `generated_file` |
 
 O protocolo exige **dois exemplos de sugestões de IA corrigidas, rejeitadas ou
@@ -436,7 +446,7 @@ edição manual de uma entrada no `memory.md`.
 - **Pedido:** `multipart/form-data` com `channel_id`, `thread_id`, `user_info` e
   `message`
 - **Resposta:** stream NDJSON com eventos `start`, `token`, `message`, `done`
-- **Configuração:** só `ASF_LLM_API_KEY`
+- **Configuração:** `ASF_LLM_API_KEY`, `ENDPOINT` e `CHANNEL_ID`
 - **Sem chave:** o fluxo não arranca; a TUI mostra o erro no chat. Não há
   respostas simuladas.
 
@@ -463,10 +473,11 @@ Ainda não há vistas dedicadas na TUI — a consulta é feita nos ficheiros:
 - **Estado e Audit Log**: `.asf_state.json`, uma entrada por execução com o
   respetivo `audit`; o chat mostra o resumo da execução em curso.
 - **AI Memory**: `mock_repo/memory.md`, consultada e editada à mão pelo
-  utilizador. O agente lê-a automaticamente no início do fluxo (`read_state`),
-  mas o utilizador não tem ainda um ecrã para a ver ou editar.
+  utilizador. Quando `core/memory.py` existir, o fluxo inclui-a no prompt a
+  partir de `memory.md`, mas o utilizador não tem ainda um ecrã para a ver ou
+  editar.
 - Ver logs e memória dentro da TUI fica como implementação futura (ver
-  [Futuro](#futuro)).
+  [Desenhado no relatório, fora do protótipo](#desenhado-no-relatório-fora-do-protótipo)).
 
 ## Ferramentas Python
 
@@ -475,24 +486,10 @@ Ainda não há vistas dedicadas na TUI — a consulta é feita nos ficheiros:
 | Interface | `textual` | TUI, widgets, workers |
 | HTTP + JSON | `http.client`, `json` (stdlib) | cliente do agent-chat e NDJSON |
 | Estado | `dataclasses` (stdlib) | `ASFState` e serialização |
-| Ficheiros | `pathlib`, `re` (stdlib) | tools reais sobre `mock_repo/` |
-| Comandos | `subprocess` (stdlib) | `exec_terminal` com allowlist e timeout |
-| Configuração | `python-dotenv` | carregar `ASF_LLM_API_KEY` |
-| PDFs | `pypdf` | previsto para `read_docs` com Issues em PDF |
-
-## Futuro
-
-Fora do protótipo atual, definido para não se perder:
-
-- **Consulta dos Audit Logs na TUI** — vista por execução (agente, tool,
-  aprovação, resultado), equivalente ao RF-52 adaptado de CLI para TUI. Hoje os
-  logs são lidos no `.asf_state.json`.
-- **Vista da AI Memory na TUI** — leitura e edição do `memory.md` do
-  repositório. Hoje o ficheiro é consultado e editado à mão.
-- **Trust levels** por agente, mantidos pelo Orchestrator num campo
-  `trust_levels` do `ASFState` (`Trusted`, `Read-only`, `Write`, `Read + exec`).
-  Serviriam para decidir automaticamente o que exige aprovação e para ajustar a
-  confiança entre execuções.
+| Ficheiros | `pathlib`, `os` (stdlib) | tools reais sobre `mock_repo/` |
+| Comandos | `subprocess` (stdlib) | `exec_terminal` com aprovação e timeout |
+| Testes | `pytest` | `exec_terminal` do Testing sobre `mock_repo/tests` |
+| Configuração | `python-dotenv` | carregar `ASF_LLM_API_KEY`, `ENDPOINT` e `CHANNEL_ID` |
 
 ## Instalação e execução
 
@@ -506,7 +503,7 @@ source .venv/bin/activate    # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 
 cp .env.example .env
-# editar .env e pôr a chave em ASF_LLM_API_KEY
+# editar .env com a chave, o endpoint e o channel_id
 
 python -m asf.main
 ```
@@ -519,18 +516,48 @@ python -m asf.main
 ```
 textual
 python-dotenv
-pypdf
+pytest
 ```
 
 ### `.env.example`
 
 ```ini
 ASF_LLM_API_KEY=sua_chave_aqui
+ENDPOINT=https://api.iaedu.pt/agent-chat//api/v1/agent/<agent_id>/stream
+CHANNEL_ID=channel_id_aqui
 ```
 
-## Ligações
+## Desenhado no relatório, fora do protótipo
 
-- **Repositório GitHub:** https://github.com/franciscocosta4/asf.git
-- **Relatório do projeto:** `07.ESW_Etapa3_Comportamento_Prototipo_Avaliacao_v1_ECT.pdf`
-- **Curso:** Engenharia de Informática, Universidade de Trás-os-Montes e Alto Douro
+O relatório desenha mais do que o protótipo implementa. O que fica de fora, por
+decisão de âmbito:
+
+| Item | No relatório | No protótipo |
+|---|---|---|
+| Ferramentas de segurança | `static_analysis` e `detect_injection` (RF-25, RF-33, RNF-20) | Security lê a árvore e o conteúdo dos ficheiros (com limite); a análise fica para o LLM |
+| Trust levels | Geridos pelo Orchestrator (RNF-09, RNF-19) | Matriz fixa de `AGENT_TOOLS`; níveis não aplicados |
+| Memória | Categorias, confirmação, expiração e atualização (RF-42 a RF-46) | `memory.md` append-only, editado à mão, sem expiração |
+| Rastreabilidade | Matriz consultável (US3, RNF-01) | Audit em JSON por execução |
+| Informação sensível | Identificação e bloqueio de divulgação (US19, RNF-21) | Não implementado |
+| Consulta de logs e memória | Vistas na interface (RF-52) | Leitura direta do `.asf_state.json` e do `memory.md` |
+| Repositórios | Escopo por repositório | Um `mock_repo` |
+| Isolamento do ChangeSet | Testar antes de aplicar ao repositório principal | O diff é aplicado ao `mock_repo` e não há reset entre retries |
+| Sanitização | Sanitizar conteúdo SemiTrusted (RNF-17) | Encapsulamento como dado; sem sanitização |
+| Destrutivos | Bloqueio com confirmação dupla (Tabela 7) | Bloqueio e registo; sem segunda confirmação |
+| Testes | Derivar e executar testes com `run_tests` (RF-32, RF-35, RF-36) | `run_tests` removida; o Developer escreve os testes no ChangeSet e o Testing executa com `exec_terminal` |
+| Permissões do Testing | Só `read_repo` e `run_tests`; `exec_terminal` é do Developer (Tabela 6) | O Testing passa a ter `exec_terminal`, sujeito à aprovação humana; alarga o menor privilégio |
+| Permissões do Architecture | Só `read_repo` e `grep` (Tabela 6) | `read_repo` e `exec_terminal`; o `grep` corre por aí e todos os comandos exigem aprovação |
+| Allowlist | Comandos pré-aprovados (protocolo 5.5) | Não existe; o `exec_terminal` aceita qualquer comando, com aprovação humana e bloqueio de destrutivos |
+| Wrappers removidos | `read_issue`, `write_audit` e `request_approval` na matriz | Chamadas diretas a `state.issue`, `state.log()` e `ui.approve()` |
+| Pesquisa de código | `grep` como tool | Comando `grep` do `exec_terminal` |
+| Tool de memória | `update_memory` (RF-47) | Só entra quando `core/memory.py` existir |
+| Tools removidas | `read_state`, `read_docs` e `run_tests` na Tabela 6 | Não existem como tools; o fluxo usa `state.brief()`, a Issue e `exec_terminal` |
+| Projetos não-Python | Testes reais ou simulados | O Testing identifica a stack e executa o comando de teste adequado, com aprovação |
+| Clarificação de Issues | Pedir clarificação quando a Issue é ambígua (RF-03, RF-20) | Não há ciclo dedicado de clarificação |
+| Interceção | O Orchestrator interceta `exec_terminal` e escrita (RF-27) | A validação fica dentro das tools; sem ponto único de interceção |
+| Ferramentas externas | CI e análise estática fora do sistema | Não integradas |
+
+Isto não invalida a arquitetura: o protótipo mantém a matriz de permissões, as
+aprovações humanas, o bloqueio de destrutivos e o audit. O que falta está
+identificado para não se perder.
 

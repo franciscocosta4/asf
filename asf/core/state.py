@@ -31,6 +31,18 @@ def _read_store(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def load_store(path: Path = STATE_FILE) -> dict[str, Any]:
+    """Lê o ficheiro completo: execuções e audit."""
+    return _read_store(Path(path))
+
+
+def _write_store(store: dict[str, Any], path: Path) -> None:
+    path.write_text(
+        json.dumps(store, indent=2, ensure_ascii=False, default=str),
+        encoding="utf-8",
+    )
+
+
 def _format(value: Any) -> str:
     """Passa um valor do estado a texto de uma linha para o prompt."""
     if value is None or value == "" or value == {} or value == []:
@@ -84,10 +96,7 @@ class ASFState:
         audit = data.pop("audit")
         store.setdefault("executions", {})[self.execution_id] = data
         store.setdefault("audit", {})[self.execution_id] = audit
-        path.write_text(
-            json.dumps(store, indent=2, ensure_ascii=False, default=str),
-            encoding="utf-8",
-        )
+        _write_store(store, path)
 
     @classmethod
     def load(cls, execution_id: str, path: Path = STATE_FILE) -> ASFState:
