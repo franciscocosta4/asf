@@ -30,7 +30,7 @@ para o utilizador) e **memória do projeto** em `memory.md` por repositório.
 |---|---|
 | `asf/llm/client.py` | ✅ implementado — pedido multipart + stream NDJSON |
 | `asf/tui.py` | ✅ implementado — chat com streaming, sidebar, estado por execução |
-| `asf/core/state.py` | ⬜ a implementar — `ASFState` + persistência + `log()` |
+| `asf/core/state.py` | ✅ implementado — `ASFState`, persistência, `log()`, `brief()` |
 | `asf/core/tools.py` | ⬜ a implementar — tools + matriz + validação + `exec_terminal` |
 | `asf/core/memory.py` | ⬜ a implementar — `memory.md` (leitura, confirmação, append) |
 | `asf/agents/roles.py` | ⬜ a implementar — os 6 agentes como dados |
@@ -60,7 +60,7 @@ asf/
     ├── tui.py                # aplicação Textual + adaptador de UI do fluxo
     ├── core/
     │   ├── __init__.py
-    │   ├── state.py          # ASFState (dataclass), load/save, log(), brief()
+    │   ├── state.py          # ASFState, load(execution_id)/save, log(), brief()
     │   ├── tools.py          # tools, AGENT_TOOLS, call_tool(), exec_terminal
     │   └── memory.py         # memory.md: load(), render(), add(), update()
     ├── agents/
@@ -120,7 +120,7 @@ OpenAI: pedido `multipart/form-data`, resposta em NDJSON. Tudo com a stdlib.
 - Helpers privados: `_multipart()` (codifica os campos) e `_events()` (parse
   linha a linha do stream).
 
-### `asf/core/state.py` ⬜
+### `asf/core/state.py` ✅
 
 Estado partilhado, uma única dataclass, sem lógica de negócio.
 
@@ -145,14 +145,16 @@ class ASFState:
     failure_reason: str | None = None
 ```
 
-- `load(path) -> ASFState` / `save(path)` — serializa com `dataclasses.asdict`;
-  o `.asf_state.json` guarda `executions` (uma entrada `ASFState` por execução)
-  e o `audit` de cada uma.
+- `ASFState.load(execution_id, path) -> ASFState` / `save(path)` — serializa
+  com `dataclasses.asdict`; o `.asf_state.json` guarda `executions` (uma
+  entrada `ASFState` por execução) e o `audit` de cada uma. O `save()` mexe só
+  na execução atual e preserva as restantes no ficheiro.
 - `log(event, **campos)` — acrescenta `{"ts", "event", **campos}` ao `audit`.
   É o único mecanismo de logging: `write_audit` da matriz resolve para `state.log()`.
 - `brief() -> str` — resumo compacto (issue, rota, requisitos, ChangeSet,
-  resultados) que vai nos prompts. Evita reenviar o estado inteiro ao LLM.
-  Inclui a memória do projeto, limitada a ~5 entradas por categoria.
+  resultados) que vai nos prompts. Corta os campos longos para não reenviar o
+  estado inteiro ao LLM. A memória do projeto entra aqui quando
+  `core/memory.py` estiver implementado, limitada a ~5 entradas por categoria.
 
 Estados: `received → analysing → planning → developing → testing → security →
 reviewing → awaiting_approval → done`, com saídas `rejected`, `escalated` e
