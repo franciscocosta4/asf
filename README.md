@@ -32,7 +32,7 @@ para o utilizador) e **memória do projeto** em `memory.md` por repositório.
 | `asf/tui.py` | ✅ implementado — chat com streaming, sidebar, estado por execução |
 | `asf/core/state.py` | ✅ implementado — `ASFState`, persistência, `log()`, `brief()` |
 | `asf/core/tools.py` | ✅ implementado — tools + matriz + `exec_terminal` + `create_patch` |
-| `asf/core/memory.py` | ⬜ a implementar — `memory.md` (leitura, confirmação, append) |
+| `asf/core/memory.py` | ✅ implementado — `memory.md` (load, render, add) |
 | `asf/agents/roles.py` | ⬜ a implementar — os 6 agentes como dados |
 | `asf/agents/flow.py` | ⬜ a implementar — `run_flow()` com retry e aprovações |
 
@@ -195,7 +195,7 @@ quando `core/memory.py` existir.
 segurança determinísticos nesta fase, porque `static_analysis` e
 `detect_injection` ficaram fora do protótipo.
 
-### `asf/core/memory.py` ⬜
+### `asf/core/memory.py` ✅
 
 A memória durável de **um repositório**, num único `memory.md` na raiz desse
 repositório (no protótipo, `mock_repo/memory.md`). Escopo por repo, não global.
@@ -205,8 +205,9 @@ repositório (no protótipo, `mock_repo/memory.md`). Escopo por repo, não globa
   por categoria (as mais recentes).
 - `add(root, category, text)` — append de uma linha `- texto` na secção certa;
   cria o ficheiro a partir do template se não existir.
-- `update(root, entries) -> list[str]` — valida categoria/formato, remove
-  duplicados (case-insensitive) e devolve o que foi aceite.
+- `update(root, entries) -> list[str]` — a implementar com o fluxo: valida
+  categoria/formato, remove duplicados (case-insensitive) e devolve o que foi
+  aceite.
 
 **Confirmação obrigatória:** nenhuma entrada é gravada sem `ui.approve(...)`
 (`y`/`n` no chat). Rejeitada → `memory_rejected` no audit e nada é escrito.
