@@ -33,7 +33,7 @@ para o utilizador) e **memória do projeto** em `memory.md` por repositório.
 | `asf/core/state.py` | ✅ implementado — `ASFState`, persistência, `log()`, `brief()` |
 | `asf/core/tools.py` | ✅ implementado — tools + matriz + `exec_terminal` + `create_patch` |
 | `asf/core/memory.py` | ✅ implementado — `memory.md` (load, render, add) |
-| `asf/agents/roles.py` | ⬜ a implementar — os 6 agentes como dados |
+| `asf/agents/roles.py` | ✅ implementado — os 6 agentes como dados |
 | `asf/agents/flow.py` | ⬜ a implementar — `run_flow()` com retry e aprovações |
 
 Neste momento a TUI já envia a Issue ao LLM e faz streaming da resposta. As
@@ -218,7 +218,7 @@ Aceite → `memory_updated`. Depois de gravada, só o utilizador a altera à mã
 apagada manualmente. Detalhes das categorias na secção
 [Memória do projeto](#memória-do-projeto-memorymd).
 
-### `asf/agents/roles.py` ⬜
+### `asf/agents/roles.py` ✅
 
 Os 6 agentes do fluxo, por ordem, como dados — sem classes nem métodos:
 
