@@ -6,52 +6,106 @@ sidebar, abre um ``thread_id`` novo e faz streaming da resposta para o chat.
 Teclas: Enter submete, Ctrl+Q sai.
 """
 
+from __future__ import annotations
+
+import threading
 from typing import Any
 
-from rich.markup import escape
+from rich.text import Text
 from textual import on, work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.widgets import Footer, Header, Input, Label, ListItem, ListView, Static
 
+from asf.agents.flow import run_flow
 from asf.core.state import ASFState, load_store
-from asf.llm import LLMClient, LLMError
+from asf.llm import LLMClient
 
-#: Cor (markup Rich) das respostas do LLM. Trocar para "grey70" para cinza.
+#: Estilo Rich das respostas do LLM. Trocar para "grey70" para cinza.
 REPLY_STYLE = "white"
+
+#: Segundos à espera de um ``y``/``n`` antes de considerar recusado.
+APPROVAL_TIMEOUT = 300.0
 
 
 class ChatLog(Static):
-    """Chat/log: linhas com markup e uma linha em streaming."""
+    """Chat/log: linhas como texto literal e uma linha em streaming.
+
+    O conteúdo é guardado em ``Text`` (Rich) para que nada seja interpretado
+    como markup — as respostas do LLM podem conter ``[...]`` arbitrários.
+    """
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__("", **kwargs)
-        self._lines: list[str] = []
+        self._lines: list[Text] = []
         self._streaming = False
 
     def append(self, text: str = "", style: str = "") -> None:
-        self._lines.append(f"[{style}]{text}[/{style}]" if style else text)
+        self._lines.append(Text(text, style=style))
         self._streaming = False
-        self.update("\n".join(self._lines))
+        self._refresh()
 
     def stream(self, delta: str, style: str = REPLY_STYLE) -> None:
-        """Acrescenta texto literal (escapado) à linha em streaming."""
+        """Acrescenta texto literal à linha em streaming."""
         if not self._streaming:
-            self._lines.append("")
+            self._lines.append(Text(style=style))
             self._streaming = True
-        fragment = escape(delta)
-        if style:
-            fragment = f"[{style}]{fragment}[/{style}]"
-        self._lines[-1] += fragment
-        self.update("\n".join(self._lines))
+        self._lines[-1].append(delta)
+        self._refresh()
+
+    def _refresh(self) -> None:
+        scroll = self.parent
+        at_bottom = isinstance(scroll, VerticalScroll) and scroll.is_vertical_scroll_end
+        content = Text()
+        for index, line in enumerate(self._lines):
+            if index:
+                content.append("\n")
+            content.append_text(line)
+        self.update(content)
+        if at_bottom and isinstance(scroll, VerticalScroll):
+            scroll.scroll_end(animate=False)
 
 
 class ExecutionList(ListView):
     """Lista de execuções na sidebar."""
 
     def add_execution(self, execution_id: str, issue: str) -> None:
-        self.append(ListItem(Label(f"[b]{execution_id}[/b]\n{escape(issue[:40])}")))
+        label = Text(execution_id, style="bold")
+        label.append("\n")
+        label.append(issue[:40])
+        self.append(ListItem(Label(label)))
+
+
+class FlowUI:
+    """Adaptador entre o fluxo (worker thread) e o chat da TUI."""
+
+    def __init__(self, app: ASFApp, chat: ChatLog) -> None:
+        self.app = app
+        self.chat = chat
+
+    def say(self, text: str = "", style: str = "") -> None:
+        self.app.call_from_thread(self.chat.append, text, style)
+
+    def stream(self, delta: str) -> None:
+        self.app.call_from_thread(self.chat.stream, delta)
+
+    def approve(self, question: str) -> bool:
+        self.app.call_from_thread(self.chat.append, f"{question} (y/n)", "bold yellow")
+        approved = self.app.wait_approval()
+        if self.app.approval_timed_out:
+            self.say(
+                f"Sem resposta em {APPROVAL_TIMEOUT:.0f}s; aprovação considerada recusada.",
+                "bold red",
+            )
+        return approved
+
+    def finish(self, state: ASFState) -> None:
+        self.chat.append()
+        self.chat.append(
+            f"execution_id: {state.execution_id} | estado: {state.status}", "dim"
+        )
+        self.chat.append()
 
 
 class ASFApp(App):
@@ -64,11 +118,37 @@ class ASFApp(App):
     Screen { background: $surface; }
     #sidebar { width: 32; height: 100%; border: solid $primary; padding: 1; }
     #main { height: 1fr; padding: 1; }
-    #chat { height: 1fr; padding: 1; background: $panel; color: $text; }
+    #chat-scroll {
+        height: 1fr; padding: 0 1; background: $panel; color: $text;
+        scrollbar-size-vertical: 1;
+    }
+    #chat { height: auto; }
     #chat-input { height: 3; margin-top: 1; border: solid $primary; }
     """
 
     BINDINGS = [Binding("ctrl+q", "quit", "Sair")]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._approval_event = threading.Event()
+        self._approval_answer = False
+        self._awaiting_approval = False
+        self._approval_timed_out = False
+
+    @property
+    def approval_timed_out(self) -> bool:
+        return self._approval_timed_out
+
+    def wait_approval(self, timeout: float = APPROVAL_TIMEOUT) -> bool:
+        """Bloqueia a worker até o utilizador responder ``y``/``n``."""
+        self._approval_answer = False
+        self._approval_timed_out = False
+        self._awaiting_approval = True
+        self._approval_event.clear()
+        answered = self._approval_event.wait(timeout)
+        self._awaiting_approval = False
+        self._approval_timed_out = not answered
+        return answered and self._approval_answer
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -77,14 +157,14 @@ class ASFApp(App):
                 yield Label("[b]EXECUÇÕES[/b]")
                 yield ExecutionList()
             with Vertical(id="main"):
-                yield ChatLog(id="chat")
+                yield VerticalScroll(ChatLog(id="chat"), id="chat-scroll")
                 yield Input(placeholder="Submeta uma Issue ou User Story...", id="chat-input")
         yield Footer()
 
     def on_mount(self) -> None:
         chat = self.query_one("#chat", ChatLog)
-        chat.append("[bold]Bem-vindo à Agentic Software Factory![/bold]")
-        chat.append("[dim]Submeta uma Issue ou User Story para falar com o LLM.[/dim]")
+        chat.append("Bem-vindo à Agentic Software Factory!", "bold")
+        chat.append("Submeta uma Issue ou User Story para falar com o LLM.", "dim")
         chat.append()
 
         state = load_store()
@@ -102,12 +182,22 @@ class ASFApp(App):
             return
 
         chat = self.query_one("#chat", ChatLog)
-        chat.append(f"[bold yellow]> {escape(text)}[/bold yellow]")
+        if self._awaiting_approval:
+            answer = text.lower()
+            if answer not in {"y", "n"}:
+                chat.append("Responda y (sim) ou n (não).", "yellow")
+                return
+            self._approval_answer = answer == "y"
+            self._awaiting_approval = False
+            self._approval_event.set()
+            return
+
+        chat.append(f"> {text}", "bold yellow")
         chat.append()
 
         client = LLMClient()
         if not client.configured:
-            chat.append("[bold red]❌ ASF_LLM_API_KEY não definida no .env[/bold red]")
+            chat.append("❌ ASF_LLM_API_KEY não definida no .env", "bold red")
             return
 
         state = load_store()
@@ -118,78 +208,22 @@ class ASFApp(App):
             issue=text,
             status="running",
             thread_id=thread_id,
-            current_agent="orchestrator",
+            current_agent="Orchestrator",
         )
         execution.log("issue_received", execution_id=execution_id, issue=text)
         execution.save()
 
         self.query_one(ExecutionList).add_execution(execution_id, text)
-        self._run_llm(execution_id, text, thread_id, client, chat)
+        self._run_flow(execution, client, FlowUI(self, chat))
 
     @work(thread=True)
-    def _run_llm(
-        self,
-        execution_id: str,
-        issue: str,
-        thread_id: str,
-        client: LLMClient,
-        chat: ChatLog,
-    ) -> None:
-        """Envia a Issue ao LLM e faz streaming da resposta para o chat."""
-
-        def say(text: str = "", style: str = "") -> None:
-            self.call_from_thread(chat.append, text, style)
-
-        say("[magenta][Orchestrator][/] A enviar a Issue ao LLM...")
-        say(f"[dim]thread_id: {thread_id}[/dim]")
-        say()
-
-        received = 0
-        failure: str | None = None
+    def _run_flow(self, execution: ASFState, client: LLMClient, ui: FlowUI) -> None:
+        """Corre o fluxo numa thread; o chat é atualizado pelo adaptador."""
         try:
-            for event in client.stream(issue, thread_id=thread_id):
-                kind, content = event.get("type"), event.get("content")
-                if kind == "token" and content:
-                    self.call_from_thread(chat.stream, content)
-                    received += 1
-                elif kind == "message" and received == 0 and isinstance(content, dict):
-                    text = content.get("content") or ""
-                    if text:
-                        self.call_from_thread(chat.stream, text)
-                        received += 1
-                elif kind == "error":
-                    failure = str(content)
-                    break
-        except LLMError as exc:
-            failure = str(exc)
+            run_flow(execution, client, ui)
         except Exception as exc:  # noqa: BLE001 - a TUI não pode rebentar
-            failure = f"{type(exc).__name__}: {exc}"
-
-        say()
-        if failure:
-            say(f"[bold red]❌ {escape(failure)}[/bold red]")
-        elif received == 0:
-            failure = "resposta vazia do LLM"
-            say("[bold red]❌ O LLM não devolveu texto.[/bold red]")
-        else:
-            say("[bold green]✅ Resposta recebida.[/bold green]")
-        say(f"[dim]execution_id: {execution_id}[/dim]")
-        say()
-
-        self._finish(execution_id, failure)
-
-    def _finish(self, execution_id: str, failure: str | None) -> None:
-        """Grava o resultado da execução no estado e no audit."""
-        state = ASFState.load(execution_id)
-        state.status = "failed" if failure else "done"
-        state.current_agent = "orchestrator" if failure else "completed"
-        state.failure_reason = failure
-        state.log(
-            "execution_failed" if failure else "execution_completed",
-            execution_id=execution_id,
-            **({"reason": failure} if failure else {}),
-        )
-        state.save()
+            self.call_from_thread(ui.say, f"❌ {type(exc).__name__}: {exc}", "bold red")
+        self.call_from_thread(ui.finish, execution)
 
 
 def main() -> None:

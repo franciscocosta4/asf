@@ -8,6 +8,7 @@ repositório que as tools leem, alteram e testam; o código da ASF não é tocad
 - `app/service.py` — funções de preço usadas nos testes.
 - `tests/test_service.py` — testes com `pytest`.
 - `memory.md` — memória do projeto, editável à mão.
+- `static/welcome.html` — página de boas-vindas em HTML puro para o blog do António.
 
 ## Testes
 

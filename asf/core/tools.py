@@ -152,6 +152,24 @@ def _read_file(path: Path) -> str:
     return text
 
 
+def _git_apply(root: Path, patch_file: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """Corre ``git apply`` sem descobrir repositórios acima de ``root``.
+
+    Sem o ceiling, um ``root`` dentro de outra work tree faz o git interpretar
+    os caminhos a partir dessa raiz e ignorar (com sucesso) os ficheiros de
+    fora do subdiretório.
+    """
+    env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(root.parent)}
+    return subprocess.run(
+        ["git", "apply", *args, str(patch_file)],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=TIMEOUT,
+        env=env,
+    )
+
+
 def read_repo(root: str | Path | None = None, path: str | None = None) -> str:
     """Árvore do repositório ou conteúdo de um ficheiro.
 
@@ -216,27 +234,25 @@ def create_patch(
             handle.write(diff + "\n")
             patch_file = Path(handle.name)
 
-        check = subprocess.run(
-            ["git", "apply", "--check", str(patch_file)],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            timeout=TIMEOUT,
-        )
+        check = _git_apply(root, patch_file, "--check")
+        detail = check.stderr + check.stdout
+        if "Skipped patch" in detail:
+            reason = _truncate(detail)
+            state.log("failed", agent="Developer", action="create_patch", reason=reason)
+            raise ToolRejected(f"git apply ignorou o patch: {reason}")
         if check.returncode != 0:
-            reason = _truncate(check.stderr or check.stdout)
+            reason = _truncate(detail)
             state.log("failed", agent="Developer", action="create_patch", reason=reason)
             raise ToolRejected(f"git apply --check falhou: {reason}")
 
-        apply = subprocess.run(
-            ["git", "apply", str(patch_file)],
-            cwd=root,
-            capture_output=True,
-            text=True,
-            timeout=TIMEOUT,
-        )
+        apply = _git_apply(root, patch_file)
+        detail = apply.stderr + apply.stdout
+        if "Skipped patch" in detail:
+            reason = _truncate(detail)
+            state.log("failed", agent="Developer", action="create_patch", reason=reason)
+            raise ToolRejected(f"git apply ignorou o patch: {reason}")
         if apply.returncode != 0:
-            reason = _truncate(apply.stderr or apply.stdout)
+            reason = _truncate(detail)
             state.log("failed", agent="Developer", action="create_patch", reason=reason)
             raise ToolRejected(f"git apply falhou: {reason}")
     finally:

@@ -34,11 +34,12 @@ para o utilizador) e **memória do projeto** em `memory.md` por repositório.
 | `asf/core/tools.py` | ✅ implementado — tools + matriz + `exec_terminal` + `create_patch` |
 | `asf/core/memory.py` | ✅ implementado — `memory.md` (load, render, add) |
 | `asf/agents/roles.py` | ✅ implementado — os 6 agentes como dados |
-| `asf/agents/flow.py` | ⬜ a implementar — `run_flow()` com retry e aprovações |
+| `asf/agents/flow.py` | ✅ implementado — `run_flow()` com retry e aprovações |
 
-Neste momento a TUI já envia a Issue ao LLM e faz streaming da resposta. As
-tools de `core/tools.py` já existem e são chamáveis por `call_tool`, mas o fluxo
-ainda não as usa; liga-se a seguir através de `run_flow()`.
+A TUI já corre o fluxo completo: cada Issue passa por `run_flow()` num worker,
+com os 6 agentes, as tools de `core/tools.py` (via `call_tool`), aprovações
+humanas, retry/replan e memória do projeto. O audit de cada execução fica no
+`.asf_state.json`.
 
 ## Estrutura do projeto
 
@@ -57,6 +58,11 @@ asf/
 │   │   ├── __init__.py
 │   │   └── service.py
 │   └── tests/test_service.py
+├── docs/relatorio/           # texto das secções 8 e 9 do relatório (Markdown)
+├── tests/                    # testes do protótipo (pytest)
+│   ├── test_flow.py
+│   ├── test_tools.py
+│   └── test_tui.py
 └── asf/                      # pacote Python
     ├── __init__.py
     ├── main.py               # entry point: arranca a TUI
@@ -65,7 +71,7 @@ asf/
     │   ├── __init__.py
     │   ├── state.py          # ASFState, load(execution_id)/save, log(), brief()
     │   ├── tools.py          # tools, AGENT_TOOLS, call_tool(), create_patch()
-    │   └── memory.py         # memory.md: load(), render(), add(), update()
+    │   └── memory.py         # memory.md: load(), render(), add()
     ├── agents/
     │   ├── __init__.py
     │   ├── roles.py          # os 6 agentes do fluxo, como dados
@@ -89,9 +95,12 @@ Entry point. Importa `asf.tui.main` e chama-a. Sem lógica.
 
 Toda a interface e a ponte entre o fluxo (que corre numa thread) e o ecrã.
 
-- `ChatLog` — linhas de chat. `append(texto, style="")` escreve markup;
-  `stream(delta)` acrescenta texto literal (escapado) à linha em curso. É o
-  único widget que o fluxo toca.
+- `ChatLog` — linhas de chat guardadas como `rich.text.Text`, por isso nada é
+  interpretado como markup. `append(texto, style="")` acrescenta uma linha;
+  `stream(delta)` acrescenta texto à linha em curso. Fica dentro de um
+  `VerticalScroll` com auto-scroll *sticky*: acompanha o streaming, mas não
+  puxa o utilizador se este estiver a ler acima. É o único widget que o fluxo
+  toca.
 - `ExecutionList` — sidebar; uma entrada por execução.
 - `ASFApp` — compõe o layout, carrega o estado no arranque, trata do `Input` e
   corre `run_flow()` num worker `@work(thread=True)`, enviando cada fragmento
@@ -101,7 +110,7 @@ Toda a interface e a ponte entre o fluxo (que corre numa thread) e o ecrã.
   - `stream(delta)` → `ChatLog.stream`
   - `approve(pergunta) -> bool` → escreve a pergunta no chat, guarda
     `self._approval_event`/`self._approval_answer` e **bloqueia** a thread até o
-    utilizador responder (timeout de 60 s → `False`).
+    utilizador responder (timeout de 300 s → `False`, com aviso no chat).
 - **Aprovação `y`/`n`**: enquanto `self._awaiting_approval` estiver ativo, o
   handler do `Input` só interpreta `y`/`n`; qualquer outro texto é ignorado com
   aviso. Resolvido o `threading.Event`, o fluxo continua.
@@ -188,8 +197,13 @@ aprovação próprias antes de tocar no repositório. `static_analysis` e
 
 Só ficam três tools. O audit é escrito com `state.log()`, a Issue vem de
 `state.issue` e as aprovações usam `ui.approve(...)`; não há wrappers para isso.
-O `grep` passou a ser um comando do `exec_terminal` e o `update_memory` entra
-quando `core/memory.py` existir.
+O `grep` passou a ser um comando do `exec_terminal` e a memória é escrita pelo
+fluxo com `memory.add`, depois da aprovação — não há tool `update_memory`.
+
+`create_patch` corre `git apply` com `GIT_CEILING_DIRECTORIES` na pasta pai do
+repositório e recusa patches que o git tenha ignorado (`Skipped patch`), para
+não haver sucesso silencioso quando o `mock_repo` está dentro de outra work
+tree.
 
 `create_patch` e `exec_terminal` tocam no sistema a sério. Não há veredictos de
 segurança determinísticos nesta fase, porque `static_analysis` e
@@ -205,9 +219,10 @@ repositório (no protótipo, `mock_repo/memory.md`). Escopo por repo, não globa
   por categoria (as mais recentes).
 - `add(root, category, text)` — append de uma linha `- texto` na secção certa;
   cria o ficheiro a partir do template se não existir.
-- `update(root, entries) -> list[str]` — a implementar com o fluxo: valida
-  categoria/formato, remove duplicados (case-insensitive) e devolve o que foi
-  aceite.
+
+A função `update()` do desenho original não foi implementada: o fluxo valida as
+linhas propostas (`MEMORIA: categoria: texto`) e grava cada uma com `add`, depois
+de `ui.approve(...)`.
 
 **Confirmação obrigatória:** nenhuma entrada é gravada sem `ui.approve(...)`
 (`y`/`n` no chat). Rejeitada → `memory_rejected` no audit e nada é escrito.
@@ -235,7 +250,7 @@ O `flow.py` percorre esta lista; a re-invocação do *Requirements and review* n
 fim é a mesma entrada executada outra vez com outro prompt (validação de
 cobertura). Acrescentar um agente é acrescentar um dict.
 
-### `asf/agents/flow.py` ⬜
+### `asf/agents/flow.py` ✅
 
 O ciclo, numa função:
 
@@ -255,6 +270,13 @@ Por cada passo:
 5. guarda a resposta no campo certo do estado;
 6. `state.log(role["event"], agent=..., summary=...)`;
 7. aplica as aprovações e o retry/replan descritos abaixo.
+
+O prompt inclui também o conteúdo dos ficheiros mencionados no estado
+(`requirements`, `plan["design"]` e o `change_set` anterior), até 5 ficheiros e
+12 000 caracteres: sem isso, o LLM inventava o contexto dos diffs. Do output do
+Developer extrai-se o bloco ```` ```diff ```` (aplicado com `create_patch`) e do
+Testing o bloco ```` ```bash ````; `_command` ignora comentários e usa só a
+primeira linha de comando.
 
 ## Agentes
 
@@ -303,15 +325,19 @@ isso os comandos passam pela aprovação humana. O `flow.py` traduz
 
 Máquina de estados do tratamento de falhas:
 
-- **Timeout, erro de rede ou resposta inválida (JSON)** no passo → retry local
-  do mesmo passo, com o erro anexado ao prompt (máx. 3 tentativas).
+- **Timeout, erro de rede ou resposta vazia** no passo → retry local do mesmo
+  passo, com o erro anexado ao prompt (máx. 3 tentativas). As respostas são
+  texto livre com marcadores (`diff`, `bash`, `VEREDICTO`, `COBERTURA`,
+  `MEMORIA`), não JSON.
 - **`tests_failed` ou `security_findings`** → volta ao Developer com o feedback
   no prompt; `retry_count += 1`. Máx. 3 voltas.
 - **`coverage_gap`** → volta ao Developer com os requisitos em falta.
 - **`retry_count == 3`** → `status = "escalated"`: a execução pára, o chat pede
   intervenção humana (`y` para tentar mais uma volta, `n` para abortar).
-- **Falha de permissão/validação de tool** → não há retry: `tool_denied`,
-  `status = "failed"` e o motivo no chat.
+- **Falha de permissão** (`tool_denied`) → não há retry: `status = "failed"`
+  e o motivo no chat.
+- **Patch rejeitado pelo `git apply`** → volta ao Developer com o erro do git no
+  prompt, como as outras voltas de replan.
 
 Cada decisão gera eventos no audit (`retry`, `replan`, `escalated`, `aborted`).
 
@@ -364,7 +390,7 @@ termina com `status="failed"`.
 | `request_approval` | `ui.approve(...)` (`y`/`n` no chat) |
 | `read_state` | `state.brief()` no `flow.py` |
 | `read_issue` | `state.issue` no prompt |
-| `update_memory` | `core/memory.py` sobre `memory.md` (quando existir) |
+| `update_memory` | Não existe como tool: o fluxo grava com `memory.add` |
 
 Ficam de fora, além do que está no capítulo final: `static_analysis`,
 `detect_injection`, `read_docs` e `run_tests`. O `grep` passou a comando do
@@ -431,9 +457,9 @@ Quem escreve o quê:
 
 | Passo | Ação sobre a memória |
 |---|---|
-| Orchestrator | `state.brief()` direto — a memória entra no prompt quando `memory.py` existir |
+| Orchestrator | `state.brief()` direto — a memória (`render(load(root))`) entra no prompt |
 | Requirements (re-invocação) | propõe 0-2 linhas `categoria: texto` |
-| Orchestrator | grava as entradas aceites no `memory.md`, com confirmação, quando `memory.py` existir |
+| Orchestrator | grava as entradas aceites no `memory.md`, com confirmação |
 | Regras determinísticas | execução `failed` → `failed_approach` com o motivo; ChangeSet cria ficheiro → `generated_file` |
 
 O protocolo exige **dois exemplos de sugestões de IA corrigidas, rejeitadas ou
@@ -463,7 +489,8 @@ for event in client.stream("Olá"):
 ## Interface — Textual (TUI)
 
 - **Sidebar**: lista de execuções (`ExecutionList`)
-- **Área principal**: chat/log (`ChatLog`), com streaming token a token
+- **Área principal**: chat/log (`ChatLog`) num `VerticalScroll`, com streaming
+  token a token e auto-scroll *sticky*; a roda do rato permite reler
 - **Input** na base: Issues/User Stories e respostas de aprovação `y`/`n`
 - **Teclas**: `Enter` submete, `Ctrl+Q` sai
 
@@ -474,9 +501,8 @@ Ainda não há vistas dedicadas na TUI — a consulta é feita nos ficheiros:
 - **Estado e Audit Log**: `.asf_state.json`, uma entrada por execução com o
   respetivo `audit`; o chat mostra o resumo da execução em curso.
 - **AI Memory**: `mock_repo/memory.md`, consultada e editada à mão pelo
-  utilizador. Quando `core/memory.py` existir, o fluxo inclui-a no prompt a
-  partir de `memory.md`, mas o utilizador não tem ainda um ecrã para a ver ou
-  editar.
+  utilizador. O fluxo lê-a no arranque (`render(load(root))`) e inclui-a nos
+  prompts, mas o utilizador não tem ainda um ecrã para a ver ou editar.
 - Ver logs e memória dentro da TUI fica como implementação futura (ver
   [Desenhado no relatório, fora do protótipo](#desenhado-no-relatório-fora-do-protótipo)).
 
@@ -490,6 +516,7 @@ Ainda não há vistas dedicadas na TUI — a consulta é feita nos ficheiros:
 | Ficheiros | `pathlib`, `os` (stdlib) | tools reais sobre `mock_repo/` |
 | Comandos | `subprocess` (stdlib) | `exec_terminal` com aprovação e timeout |
 | Testes | `pytest` | `exec_terminal` do Testing sobre `mock_repo/tests` |
+| Testes do protótipo | `pytest` | `tests/` — fluxo, tools e TUI |
 | Configuração | `python-dotenv` | carregar `ASF_LLM_API_KEY`, `ENDPOINT` e `CHANNEL_ID` |
 
 ## Instalação e execução
@@ -511,6 +538,14 @@ python -m asf.main
 
 > O `.env` é ignorado pelo Git — a chave nunca deve ser commitada. Use o
 > `.env.example` como modelo.
+
+### Testes
+
+```bash
+python -m pytest          # testes do protótipo (tests/)
+```
+
+O `pytest` também é usado pelo Testing sobre `mock_repo/tests`.
 
 ### `requirements.txt`
 
@@ -551,7 +586,7 @@ decisão de âmbito:
 | Allowlist | Comandos pré-aprovados (protocolo 5.5) | Não existe; o `exec_terminal` aceita qualquer comando, com aprovação humana e bloqueio de destrutivos |
 | Wrappers removidos | `read_issue`, `write_audit` e `request_approval` na matriz | Chamadas diretas a `state.issue`, `state.log()` e `ui.approve()` |
 | Pesquisa de código | `grep` como tool | Comando `grep` do `exec_terminal` |
-| Tool de memória | `update_memory` (RF-47) | Só entra quando `core/memory.py` existir |
+| Tool de memória | `update_memory` (RF-47) | Não existe: o fluxo grava com `memory.add`, com aprovação |
 | Tools removidas | `read_state`, `read_docs` e `run_tests` na Tabela 6 | Não existem como tools; o fluxo usa `state.brief()`, a Issue e `exec_terminal` |
 | Projetos não-Python | Testes reais ou simulados | O Testing identifica a stack e executa o comando de teste adequado, com aprovação |
 | Clarificação de Issues | Pedir clarificação quando a Issue é ambígua (RF-03, RF-20) | Não há ciclo dedicado de clarificação |

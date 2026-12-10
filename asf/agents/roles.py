@@ -42,7 +42,7 @@ ROLES: list[dict[str, Any]] = [
         "prompt": (
             "És o agente Architecture. Analisa o repositório com as tools, avalia "
             "o impacto da alteração e propõe um plano com os ficheiros a tocar e "
-            "os riscos. Não escrevas código nem o ChangeSet; fica-te pelo plano."
+            "os riscos. Responde em texto livre, sem código nem ChangeSet."
         ),
         "event": "plan_ready",
     },
@@ -51,8 +51,10 @@ ROLES: list[dict[str, Any]] = [
         "tools": ["read_repo", "create_patch", "exec_terminal"],
         "prompt": (
             "És o agente Developer. Produzes o ChangeSet como um diff unificado "
-            "aplicável com `git apply`, com base no plano e nos requisitos. Não "
-            "alteres ficheiros gerados nem saias do repositório."
+            "aplicável com `git apply`, com base no plano e nos requisitos. "
+            "Devolve o diff num único bloco ```diff ... ``` e, fora do bloco, no "
+            "máximo uma linha de justificação. Não alteres ficheiros gerados nem "
+            "saias do repositório."
         ),
         "event": "patch_proposed",
     },
@@ -60,9 +62,9 @@ ROLES: list[dict[str, Any]] = [
         "name": "Testing",
         "tools": ["read_repo", "exec_terminal"],
         "prompt": (
-            "És o agente Testing. Deriva os testes que cobrem os requisitos, "
-            "propõe o comando a executar e interpreta o resultado, indicando o "
-            "que passou e o que falhou."
+            "És o agente Testing. Deriva os testes que cobrem os requisitos e "
+            "indica o comando a executar num bloco ```bash ... ```. Fora do "
+            "bloco, resume o que os testes cobrem."
         ),
         "event": "executed",
     },
@@ -72,7 +74,8 @@ ROLES: list[dict[str, Any]] = [
         "prompt": (
             "És o agente Security. Audita a alteração com base no código do "
             "repositório: injeção, segredos expostos, dependências e validação "
-            "de entradas. Termina com um veredicto e a lista de achados."
+            "de entradas. Começa a resposta com a linha `VEREDICTO: OK` ou "
+            "`VEREDICTO: ACHADOS` e justifica de seguida."
         ),
         "event": "security_ok",
     },
